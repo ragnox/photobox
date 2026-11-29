@@ -1,6 +1,6 @@
 // Makes Photobox installable as an app and keeps it usable on a weak connection.
 // The app itself is fetched fresh when online and served from the cache when not.
-// Thumbnails never change for a given ?v=, so they come from the cache first.
+// Thumbnails never change for a given ?v=, so they come from the cache first; private photos' are never kept.
 const SHELL = 'photobox-shell-v1';
 const THUMBS = 'photobox-thumbs-v1';
 const SHELL_FILES = ['/', '/app.js', '/style.css', '/manifest.webmanifest', '/icons/icon-192.png'];
@@ -32,7 +32,8 @@ async function thumb(request) {
   const hit = await cache.match(request);
   if (hit) return hit;
   const res = await fetch(request);
-  if (res.ok) {
+  // A private photo's thumbnail is kept nowhere (see src/private.js): it would still show once Private is locked.
+  if (res.ok && !/no-store/.test(res.headers.get('Cache-Control') ?? '')) {
     await cache.put(request, res.clone());
     if (++added % TRIM_EVERY === 0) trim(cache);
   }

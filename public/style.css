@@ -306,6 +306,20 @@ svg.i { width: 18px; height: 18px; flex: none; stroke: currentColor; fill: none;
 .dialog summary { cursor: pointer; }
 .dialog ol { padding-left: 18px; margin: 8px 0 0; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
+
+/* Private: the PIN dialog, and the bar above the private photos. */
+.pin-dialog { width: min(380px, calc(100vw - 32px)); }
+.pin-dialog label { display: flex; align-items: center; gap: 12px; margin: 0 0 10px; }
+.pin-dialog label > span { width: 92px; flex: none; color: var(--muted); }
+.pin-dialog input {
+  flex: 1; min-width: 0; height: 40px; padding: 0 12px; border-radius: 10px; letter-spacing: .3em;
+  border: 1px solid var(--line); background: var(--bg); color: var(--text); font: 18px ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.pin-dialog input:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+.pin-dialog label[hidden] { display: none; }
+.private-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 0 0 8px; }
+.private-bar p { margin: 0; max-width: 60ch; }
+.private-bar[hidden] { display: none; }
 .dialog .places { margin: -8px 0 16px; padding-left: 18px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 
 /* --- the Deleted list ------------------------------------------------- */

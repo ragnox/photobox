@@ -99,6 +99,28 @@ the computer running Photobox.
 A copy that changed since (other bytes at that path) is not deleted. Without the macOS Trash (on Linux)
 files are deleted right away.
 
+## Private photos
+
+Select photos and click **Make private** in the bar at the top, or right-click a photo and choose
+**Make Private**. The first time, Photobox asks you to choose a PIN of 4 to 8 digits.
+
+Private photos are gone from Photos, albums, favorites, the archive and the counts, here and on paired
+phones' browsers. From then on no browser keeps their pictures, and the one you made them private in
+forgets those it kept before (another browser that showed them earlier may still have small thumbnails of
+them in its cache). They show up only under
+**Private** in the sidebar, after you enter the PIN. There, **Remove from Private** puts photos back where
+they were, and **Change PIN** changes the PIN.
+
+Private locks itself when you leave it, when you click **Lock**, after 5 minutes without use, and when
+Photobox restarts. After five wrong PINs in a row, Photobox waits 30 seconds before it takes another one,
+and twice as long after each wrong one after that.
+
+Private hides photos in Photobox; it doesn't encrypt them. Their files stay in your folders as they were,
+and the export lists them as private in its manifest, so a library read back from it keeps them private.
+Phone backups and the Deleted list work as before. Forgot the PIN? `photobox forget-pin` (with the same
+`--data` as the running Photobox) removes it, and the next time Private opens, you choose a new one. The
+photos stay private.
+
 ## Commands
 
 ```
@@ -108,6 +130,7 @@ photobox serve [folders...] [--port 4567] [--open] [--data ~/.photobox] [--archi
                 [--backup-dir <existing-folder>]
 photobox scan [folders...]          # index once (all known folders if none are given), then exit
 photobox export <dest> [folders...] [--dry-run]   # copy everything into <dest>/YYYY/MM/
+photobox forget-pin                 # forget Private's PIN; a new one is chosen the next time
 photobox export [--dry-run]         # inside an archive: copy everything into the archive
 photobox sort [--dry-run] [--keep <folder>]   # inside an archive: move what's there into YYYY/MM/
 photobox sort --undo                # put back what the last sort moved

@@ -13,6 +13,7 @@ import { startPhotobox, openLibrary, scanAll, runningInstance, AlreadyRunning } 
 import { exportLibrary } from '../src/export.js';
 import { MANIFEST } from '../src/manifest.js';
 import { tilde } from '../src/activity.js';
+import { PrivateLock } from '../src/private.js';
 
 const USAGE = `photobox - your photos, on your disk
 
@@ -70,6 +71,10 @@ const USAGE = `photobox - your photos, on your disk
       --id) ends it and keeps <text> in the log. Without a running Photobox it
       does nothing.
 
+  photobox forget-pin
+      Forget the PIN of Private, if you can't remember it. Private photos stay
+      private; the next time Private is opened, Photobox asks for a new PIN.
+
 Options:
   --archive <dir>
                  Use the archive at <dir> instead of the one the current folder is in
@@ -122,7 +127,8 @@ function throttle(fn) {
 }
 
 const [command = 'serve', ...args] = positionals;
-if (opts.help || !['init', 'sort', 'merge', 'adopt', 'serve', 'scan', 'export', 'activity'].includes(command) || (command === 'init' && args.length !== 1) ||
+if (opts.help || !['init', 'sort', 'merge', 'adopt', 'serve', 'scan', 'export', 'activity', 'forget-pin'].includes(command) || (command === 'init' && args.length !== 1) ||
+    (command === 'forget-pin' && args.length) ||
     (command === 'activity' && (!['running', 'done', 'failed'].includes(args[0]) || args.length < 2)) ||
     ((command === 'sort' || command === 'adopt') && args.length) || (command === 'merge' && args.length !== (opts.undo ? 0 : 1))) {
   console.log(USAGE);
@@ -130,6 +136,11 @@ if (opts.help || !['init', 'sort', 'merge', 'adopt', 'serve', 'scan', 'export', 
 }
 const dataDir = opts.data ? path.resolve(opts.data) : defaultDataDir();
 if (command === 'init') init(args[0]);
+if (command === 'forget-pin') {
+  new PrivateLock(dataDir).resetPin();
+  console.log('✓ Private has no PIN now: the next time it is opened, Photobox asks for a new one. Private photos stay private.');
+  process.exit(0);
+}
 
 // The archive to work in, found the way git finds a repository: --archive, or the current folder.
 let archive;

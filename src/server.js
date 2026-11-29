@@ -12,6 +12,7 @@ import { requestToken, tokenCookie, nativePairingPayload } from './remote.js';
 import { exportedCopies } from './manifest.js';
 import { sourceProblem } from './config.js';
 import { STALE_MS, backupNow, count, indexingNow, nameOfSource } from './activity.js';
+import { PrivateLock } from './private.js';
 
 const run = promisify(execFile);
 const PUBLIC_DIR = fileURLToPath(new URL('../public', import.meta.url));
@@ -20,6 +21,9 @@ const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 const SEND = { dotfiles: 'allow' };
 // Thumbnails and previews never change for a given ?v=.
 const CACHED = { ...SEND, maxAge: '365d', immutable: true };
+// A private photo stays nowhere in the browser: once Private is locked, a cached copy would still show.
+const UNSTORED = { ...SEND, cacheControl: false, headers: { 'Cache-Control': 'no-store' } };
+const cachedUnless = (media) => (media.private ? UNSTORED : CACHED);
 // What an unpaired device may load on the network listener: the pairing page and the CA it needs.
 const OPEN_PATHS = new Set(['/pair.html', '/pair.js', '/style.css', '/api/pair', '/photobox-ca.crt']);
 
@@ -29,9 +33,9 @@ const viewFilter = (req) => ({
 const sourceName = (body) => (typeof body?.name === 'string' && body.name.trim().slice(0, 100)) || null;
 
 /** Send a photo or video file; motion clips ("X.MP") are MP4s under a name browsers don't know. */
-function sendMedia(res, file) {
+function sendMedia(res, file, unstored = false) {
   if (isMotionClip(file)) res.type('video/mp4');
-  res.sendFile(file, SEND);
+  res.sendFile(file, unstored ? UNSTORED : SEND);
 }
 
 function parseCursor(value) {
@@ -51,7 +55,7 @@ const showInFinder = (file) => run('open', ['-R', file]);
 const deletedText = (n, waiting, device) => `Deleted ${count(n, 'photo')}${device ? ` on ${device.name}` : ''}` +
   (waiting ? ` · ${count(waiting, 'file')} ${waiting === 1 ? 'waits' : 'wait'} for a drive to be plugged in` : '');
 
-export function createApp({ library, indexer, watcher, config, network = null, uploads = null, backup = null, deletions = null, hostControl = null, activity = null, reveal = showInFinder }, { remote = false } = {}) {
+export function createApp({ library, indexer, watcher, config, network = null, uploads = null, backup = null, deletions = null, hostControl = null, activity = null, privacy = null, reveal = showInFinder }, { remote = false } = {}) {
   const app = express();
   app.disable('x-powered-by');
   // A phone backing up: shown in the status bar while it does (see activity.js).
@@ -173,9 +177,17 @@ export function createApp({ library, indexer, watcher, config, network = null, u
   const waitingFor = (file) => Boolean(indexer.access?.pending(file));
   const stillWaiting = (res) => res.status(503).json({ error: 'Waiting for permission to read this photo\'s folder: click Allow if your Mac asks' });
 
-  const mediaOr404 = (req, res) => {
-    const media = library.media(Number(req.params.id));
-    if (!media) res.status(404).json({ error: 'Not found' });
+  // Private photos are not there for a browser that hasn't unlocked them: not even "not allowed" says they are.
+  const unlocked = (req) => Boolean(privacy?.isUnlocked(req));
+  const hidden = (req, media) => Boolean(media?.private) && !unlocked(req);
+  const locked = (res) => res.status(423).json({ error: 'Private is locked', locked: true });
+
+  const mediaOr404 = (req, res, id = req.params.id) => {
+    const media = library.media(Number(id));
+    if (!media || hidden(req, media)) {
+      res.status(404).json({ error: 'Not found' });
+      return null;
+    }
     return media;
   };
 
@@ -207,6 +219,7 @@ export function createApp({ library, indexer, watcher, config, network = null, u
   });
 
   app.get('/api/timeline', (req, res) => {
+    if (req.query.view === 'private' && !unlocked(req)) return locked(res);
     res.json(library.timeline({
       ...viewFilter(req),
       cursor: parseCursor(req.query.cursor),
@@ -215,22 +228,24 @@ export function createApp({ library, indexer, watcher, config, network = null, u
     }));
   });
 
-  app.get('/api/months', (req, res) => res.json(library.months(viewFilter(req))));
+  app.get('/api/months', (req, res) => {
+    if (req.query.view === 'private' && !unlocked(req)) return locked(res);
+    res.json(library.months(viewFilter(req)));
+  });
 
   app.get('/api/albums', (req, res) => {
     res.json(library.albums().map((a) => ({ ...a, v: a.cover ? library.media(a.cover).hash.slice(0, 10) : null })));
   });
 
   app.get('/api/media/:id', async (req, res) => {
-    const d = await details(Number(req.params.id));
-    if (!d) return res.status(404).json({ error: 'Not found' });
-    res.json(d);
+    if (!mediaOr404(req, res)) return;
+    res.json(await details(Number(req.params.id)));
   });
 
   app.get('/api/media/:id/thumb', (req, res) => {
     const media = mediaOr404(req, res);
     if (!media) return;
-    res.sendFile(thumbPath(config, media.hash), CACHED, (err) => {
+    res.sendFile(thumbPath(config, media.hash), cachedUnless(media), (err) => {
       if (err && !res.headersSent) res.status(404).end();
     });
   });
@@ -245,24 +260,26 @@ export function createApp({ library, indexer, watcher, config, network = null, u
     const ext = path.extname(file).toLowerCase();
     if (media.kind === 'video') {
       if (!BROWSER_VIDEO_EXT.has(ext)) return res.status(415).json({ error: `Can't play ${ext} in the browser` });
-      return sendMedia(res, file);
+      return sendMedia(res, file, media.private);
     }
-    if (BROWSER_IMAGE_EXT.has(ext)) return res.sendFile(file, SEND);
+    if (BROWSER_IMAGE_EXT.has(ext)) return res.sendFile(file, media.private ? UNSTORED : SEND);
     const preview = previewPath(config, media.hash);
     try {
       if (!await onDisk(preview)) await makePreview(file, preview);
-      res.sendFile(preview, CACHED);
+      res.sendFile(preview, cachedUnless(media));
     } catch (err) {
       res.status(415).json({ error: `Can't decode ${ext}: ${err.message}` });
     }
   });
 
   app.get('/api/media/:id/live', (req, res) => {
-    const video = library.mediaDetails(Number(req.params.id))?.live_video;
+    const media = mediaOr404(req, res);
+    if (!media) return;
+    const video = library.mediaDetails(media.id)?.live_video;
     const file = video && library.primaryPath(video);
     if (!file) return res.status(404).end();
     if (waitingFor(file)) return stillWaiting(res);
-    sendMedia(res, file);
+    sendMedia(res, file, media.private);
   });
 
   app.post('/api/media/:id/favorite', (req, res) => {
@@ -274,9 +291,57 @@ export function createApp({ library, indexer, watcher, config, network = null, u
     res.json({ favorite: Boolean(req.body?.favorite), version: indexer.version });
   });
 
+  // --- private photos (see private.js) ---------------------------------------
+
+  app.get('/api/private', (req, res) => {
+    res.json({ available: Boolean(privacy), pin: privacy?.hasPin() ?? false, unlocked: unlocked(req), idleMs: privacy?.idleMs ?? null });
+  });
+
+  /** A PIN step: its session goes in a cookie, so that pictures load as well (they can't send a header). */
+  const withPin = (step) => (req, res) => {
+    if (!privacy) return res.status(503).json({ error: 'Private photos are unavailable' });
+    let token;
+    try { token = step(req.body ?? {}); } catch (err) {
+      if (err.retryAfter) res.setHeader('Retry-After', String(err.retryAfter));
+      throw err;
+    }
+    res.setHeader('Set-Cookie', PrivateLock.cookie(token, { secure: remote }));
+    res.json({ unlocked: true, version: indexer.version });
+  };
+  // Choose a PIN, or change it (with the current one).
+  app.post('/api/private/pin', withPin(({ pin, current }) => privacy.setPin(pin, current ?? null)));
+  app.post('/api/private/unlock', withPin(({ pin }) => privacy.unlock(pin)));
+  app.post('/api/private/lock', (req, res) => {
+    privacy?.lock(privacy.tokenOf(req));
+    res.setHeader('Set-Cookie', PrivateLock.cookie(null, { secure: remote }));
+    res.json({ unlocked: false });
+  });
+
+  // Make photos private, which only needs a PIN to get them back with, or take them out of Private, which needs it unlocked.
+  app.post('/api/media/private', (req, res) => {
+    if (!privacy) return res.status(503).json({ error: 'Private photos are unavailable' });
+    const list = req.body?.ids;
+    if (!Array.isArray(list) || !list.length || list.length > 10_000 || !list.every((id) => Number.isSafeInteger(id) && id > 0)) {
+      return res.status(400).json({ error: 'ids must be a list of photo ids' });
+    }
+    const on = req.body?.private === true;
+    if (!privacy.hasPin()) return res.status(409).json({ error: 'Choose a PIN first', pin: false });
+    if (!on && !unlocked(req)) return locked(res);
+    const ids = list.filter((id) => {
+      const media = library.media(id);
+      return media && !hidden(req, media) && media.live_of == null && media.superseded_by == null;
+    });
+    if (library.setPrivate(ids, on)) {
+      indexer.changed();
+      backup?.request(true); // the export's manifest says which photos are private
+    }
+    res.json({ ids, private: on, version: indexer.version });
+  });
+
   // Delete the photo from all devices: its files here go to the Trash, phones delete theirs (see deletions.js).
   app.delete('/api/media/:id', async (req, res) => {
     if (!deletions) return res.status(503).json({ error: 'Deleting is unavailable' });
+    if (!mediaOr404(req, res)) return;
     const result = await deletions.delete(Number(req.params.id));
     if (!result) return res.status(404).json({ error: 'Not found' });
     activity?.add(deletedText(1, result.waiting, req.device));
@@ -290,7 +355,10 @@ export function createApp({ library, indexer, watcher, config, network = null, u
     if (!Array.isArray(list) || !list.length || list.length > 10_000 || !list.every((id) => Number.isSafeInteger(id) && id > 0)) {
       return res.status(400).json({ error: 'ids must be a list of photo ids' });
     }
-    const result = await deletions.deleteMany(list);
+    // Private photos while locked: as if they weren't there.
+    const shown = list.filter((id) => !hidden(req, library.media(id)));
+    const result = await deletions.deleteMany(shown);
+    for (const id of list) if (!shown.includes(id)) result.failed.push({ id, error: 'Not found' });
     if (result.deleted.length) activity?.add(deletedText(result.deleted.length, result.waiting, req.device));
     if (result.failed.length) activity?.add(`Couldn't delete ${count(result.failed.length, 'photo')} yet`, { failed: true });
     res.json({ ...result, version: indexer.version });
@@ -308,8 +376,8 @@ export function createApp({ library, indexer, watcher, config, network = null, u
 
   // Show one of the photo's files in Finder: the one asked for, else the copy in the library folder, else an original.
   app.post('/api/media/:id/reveal', hostOnly, async (req, res) => {
+    if (!mediaOr404(req, res)) return;
     const d = await details(Number(req.params.id));
-    if (!d) return res.status(404).json({ error: 'Not found' });
     const known = [d.copy, ...d.files.map((f) => f.path), ...d.versions.flatMap((v) => v.files.map((f) => f.path))].filter(Boolean);
     const file = req.body?.path ? known.find((p) => p === req.body.path) : known[0];
     if (process.platform !== 'darwin') return res.status(501).json({ error: 'Only supported on macOS' });
@@ -326,6 +394,7 @@ export function createApp({ library, indexer, watcher, config, network = null, u
     }
     const files = [];
     for (const id of list) {
+      if (hidden(req, library.media(id))) continue;
       const d = await details(id);
       const file = d && (d.copy ?? library.primaryPath(id));
       if (file && !waitingFor(file) && await onDisk(file)) files.push(file);

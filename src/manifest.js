@@ -58,6 +58,7 @@ export function manifestMeta(entry) {
     description: typeof entry.description === 'string' ? entry.description.trim() || null : null,
     favorite: entry.favorite === true,
     archived: entry.archived === true,
+    private: entry.private === true,
     people: strings(entry.people),
     camera: typeof entry.camera === 'string' ? entry.camera : null,
     albums: strings(entry.albums),

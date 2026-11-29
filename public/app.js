@@ -34,6 +34,8 @@ const ICONS = {
   trash: '<path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M10 11v6M14 11v6"/>',
   share: '<path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8M16 6l-4-4-4 4M12 2v13"/>',
   send: '<path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/>',
+  lock: '<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
+  unlock: '<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/>',
 };
 const icon = (name) => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name]}</svg>`;
 for (const el of document.querySelectorAll('[data-icon]')) el.insertAdjacentHTML('afterbegin', icon(el.dataset.icon));
@@ -50,7 +52,9 @@ async function api(path, { method = 'GET', body } = {}) {
   // A phone whose pairing was removed on the computer: back to the pairing page.
   if (res.status === 401 && state.remote) location.href = '/pair.html';
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || res.statusText);
+  // Private locked itself meanwhile (no use for a while): show it locked.
+  if (res.status === 423 && data.locked) privateExpired();
+  if (!res.ok) throw Object.assign(new Error(data.error || res.statusText), { status: res.status });
   return data;
 }
 
@@ -121,6 +125,8 @@ const state = {
   remote: false,
   network: null,
   canDelete: false,
+  privateUnlocked: false, // this browser unlocked Private (see private.js)
+  privateIdleMs: 5 * 60_000,
 };
 const months = new Map(); // 'YYYY-MM' -> { el }
 const days = new Map(); // 'YYYY-MM-DD' -> { el, header, rows, items }
@@ -391,10 +397,14 @@ function showSelection() {
   $('#select-count').textContent = selected.size === 1 ? '1 selected' : `${selected.size} selected`;
   $('#select-share').hidden = !canShare();
   $('#select-whatsapp').hidden = !canWhatsApp();
+  const inPrivate = state.view === 'private';
+  $('#select-private .label').textContent = inPrivate ? 'Remove from Private' : 'Make private';
+  $('#select-private .i').outerHTML = icon(inPrivate ? 'unlock' : 'lock');
 }
 
 $('#select-clear').addEventListener('click', clearSelection);
 $('#select-delete').addEventListener('click', () => deleteSelected());
+$('#select-private').addEventListener('click', () => setPrivate(state.items.filter((i) => selected.has(i.id)), state.view !== 'private'));
 $('#select-share').addEventListener('click', (e) => share(state.items.filter((i) => selected.has(i.id)), below(e.currentTarget)));
 $('#select-whatsapp').addEventListener('click', () => sendToWhatsApp(state.items.filter((i) => selected.has(i.id))));
 
@@ -465,7 +475,7 @@ function parseHash() {
   if (album) return { view: 'all', album: Number(album[1]), source: null };
   const source = h.match(/^source\/(\d+)/);
   if (source) return { view: 'all', album: null, source: Number(source[1]) };
-  return { view: ['favorites', 'videos', 'archive', 'deleted'].includes(h) ? h : 'all', album: null, source: null };
+  return { view: ['favorites', 'videos', 'archive', 'private', 'deleted'].includes(h) ? h : 'all', album: null, source: null };
 }
 
 function viewTitle() {
@@ -474,14 +484,18 @@ function viewTitle() {
     return album ? `${album.name}${albumSource(album) ? ` · ${albumSource(album)}` : ''}` : 'Album';
   }
   if (state.source) return sourceById(state.source) ? `From ${sourceLabel(sourceById(state.source))}` : 'Source';
-  return { favorites: 'Favorites', videos: 'Videos', archive: 'Archive', deleted: 'Deleted' }[state.view];
+  return { favorites: 'Favorites', videos: 'Videos', archive: 'Archive', private: 'Private', deleted: 'Deleted' }[state.view];
 }
 
-function setView() {
+/** Show the view the address names. `reloading`: the same view again, for new photos - Private doesn't ask for the PIN then. */
+function setView({ reloading = false } = {}) {
   // A link in the photo info (one of its sources) leads out of the viewer.
   if (!$('#lightbox').hidden) closeLightbox();
   const { view, album, source } = parseHash();
+  // Leaving Private locks it.
+  const leaving = state.view === 'private' && view !== 'private' && state.privateUnlocked;
   state.view = view;
+  if (leaving) lockPrivate();
   state.album = album;
   state.source = source;
   for (const a of document.querySelectorAll('#nav a')) a.classList.toggle('active', !album && !source && a.dataset.view === view);
@@ -503,6 +517,10 @@ function setView() {
     deletedKey = '';
     updateChrome();
     renderDeleted();
+    return;
+  }
+  if (view === 'private') {
+    openPrivate({ ask: !reloading });
     return;
   }
   loadMonths();
@@ -694,10 +712,17 @@ function updateChrome() {
   const empty = $('#empty');
   const isEmpty = !state.items.length && !state.hasOlder && !state.loading && state.view !== 'deleted';
   empty.hidden = !isEmpty;
+  $('#private-bar').hidden = !(state.view === 'private' && state.privateUnlocked);
   if (!isEmpty) return;
   const show = (art, title, text = '', extra = '') =>
     (empty.innerHTML = `<div class="art">${icon(art)}</div><h2>${title}</h2>${text && `<p>${text}</p>`}${extra}`);
-  if (!state.sources.length && state.remote) show('image', 'No photos yet', 'Add folders in Photobox on your computer.');
+  if (state.view === 'private' && !state.privateUnlocked) {
+    show('lock', 'Private is locked', 'Your private photos are shown here once you unlock them with your PIN.',
+      `<button class="btn primary" data-action="unlock">${icon('lock')}Unlock</button>`);
+  } else if (state.view === 'private') {
+    show('lock', 'Nothing private',
+      'Select photos and choose Make private: they leave Photos, albums, favorites and the archive, and show up only here, once you unlock it with your PIN.');
+  } else if (!state.sources.length && state.remote) show('image', 'No photos yet', 'Add folders in Photobox on your computer.');
   else if (!state.sources.length) {
     show('image', 'Bring your photos home',
       'Add an extracted Google Takeout or any folder of photos. Photobox reads dates, places and albums from the Takeout JSON files, removes duplicates, and keeps watching the folder.',
@@ -709,8 +734,11 @@ function updateChrome() {
   }
 }
 
-$('#empty').addEventListener('click', (e) => e.target.closest('[data-action="add"]') && openAddDialog());
-$('#newest-btn').addEventListener('click', () => setView());
+$('#empty').addEventListener('click', (e) => {
+  if (e.target.closest('[data-action="add"]')) openAddDialog();
+  if (e.target.closest('[data-action="unlock"]')) openPrivate({ ask: true });
+});
+$('#newest-btn').addEventListener('click', () => setView({ reloading: true }));
 $('#menu-btn').addEventListener('click', (e) => {
   e.currentTarget.setAttribute('aria-expanded', document.body.classList.toggle('menu-open'));
 });
@@ -756,7 +784,7 @@ async function poll() {
 function reload() {
   lastReload = Date.now();
   loadAlbums();
-  setView();
+  setView({ reloading: true });
 }
 
 /** New photos arrived: reload when nothing would jump under the user, otherwise offer to. */
@@ -1300,6 +1328,181 @@ async function deleteSelected() {
 
 $('#lb-delete').addEventListener('click', () => deletePhoto());
 
+// --- private photos -------------------------------------------------------------
+// Out of every other view; shown in Private once it's unlocked with the PIN, until it locks again:
+// on Lock, on leaving it, after a while of no use, or when the host restarts (see src/private.js).
+
+const pinDialog = $('#pin-dialog');
+let pinMode = null;
+let pinDone = null;
+let privateTimer = null;
+let privatePinged = 0;
+
+/** The PIN dialog: 'choose' a PIN, 'unlock' with it, or 'change' it. Resolves true once that worked. */
+function askPin(mode) {
+  pinDone?.(false);
+  const [title, text, action] = {
+    choose: ['Choose a PIN for Private', 'Private photos are hidden everywhere else in Photobox, and on your phones, until you unlock Private with this PIN: 4 to 8 digits.', 'Choose PIN'],
+    unlock: ['Private is locked', 'Enter your PIN to see your private photos.', 'Unlock'],
+    change: ['Change the PIN', 'The PIN you use now, then the new one: 4 to 8 digits.', 'Change PIN'],
+  }[mode];
+  pinMode = mode;
+  $('#pin-title').textContent = title;
+  $('#pin-text').textContent = text;
+  $('#pin-ok').textContent = action;
+  $('#pin-label').textContent = mode === 'unlock' ? 'PIN' : 'New PIN';
+  $('#pin-current-row').hidden = mode !== 'change';
+  $('#pin-again-row').hidden = mode === 'unlock';
+  for (const input of pinDialog.querySelectorAll('input')) input.value = '';
+  $('#pin-error').textContent = '';
+  pinDialog.showModal();
+  (mode === 'change' ? $('#pin-current') : $('#pin-input')).focus();
+  return new Promise((resolve) => {
+    pinDone = (ok) => {
+      pinDone = null;
+      if (pinDialog.open) pinDialog.close();
+      resolve(ok);
+    };
+  });
+}
+
+$('#pin-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const pin = $('#pin-input').value;
+  const wrong = (text) => {
+    $('#pin-error').textContent = text;
+    $('#pin-input').select();
+  };
+  if (!/^\d{4,8}$/.test(pin)) return wrong('A PIN is 4 to 8 digits.');
+  if (pinMode !== 'unlock' && pin !== $('#pin-again').value) return wrong("The two PINs aren't the same.");
+  try {
+    if (pinMode === 'unlock') await api('/api/private/unlock', { method: 'POST', body: { pin } });
+    else await api('/api/private/pin', { method: 'POST', body: { pin, current: pinMode === 'change' ? $('#pin-current').value : undefined } });
+    privateActive(false);
+    pinDone?.(true);
+  } catch (err) {
+    wrong(err.message.endsWith('.') ? err.message : `${err.message}.`);
+  }
+});
+$('#pin-cancel').addEventListener('click', () => pinDone?.(false));
+pinDialog.addEventListener('cancel', (e) => {
+  e.preventDefault();
+  pinDone?.(false);
+});
+pinDialog.addEventListener('close', () => !pinDialog.open && pinDone?.(false));
+
+/** Open Private: ask for the PIN first (`ask`), or choose one, unless this browser has it unlocked. */
+async function openPrivate({ ask = true } = {}) {
+  const gen = state.generation;
+  // Nothing loads until it's unlocked; meanwhile it says neither "locked" nor "nothing here".
+  state.hasOlder = false;
+  state.loading = true;
+  const settle = () => {
+    if (gen !== state.generation) return false;
+    state.loading = false;
+    updateChrome();
+    return true;
+  };
+  let info;
+  try { info = await api('/api/private'); } catch (err) { settle(); return toast(err.message); }
+  if (gen !== state.generation) return;
+  state.privateIdleMs = info.idleMs ?? state.privateIdleMs;
+  state.privateUnlocked = info.unlocked;
+  if (!info.unlocked) {
+    settle(); // shows it locked
+    if (!ask || pinDialog.open || !await askPin(info.pin ? 'unlock' : 'choose')) return;
+  }
+  state.hasOlder = true;
+  if (!settle()) return;
+  privateActive(false);
+  loadMonths();
+  loadOlder();
+}
+
+/** Private is in use: it stays unlocked for a while more, here and on the host (which a request now and then tells). */
+function privateActive(ping = true) {
+  state.privateUnlocked = true;
+  clearTimeout(privateTimer);
+  // A little before the host locks it by itself.
+  privateTimer = setTimeout(() => lockPrivate(), Math.max(10_000, state.privateIdleMs - 15_000));
+  if (!ping) privatePinged = Date.now();
+  else if (Date.now() - privatePinged > 60_000) {
+    privatePinged = Date.now();
+    api('/api/private').catch(() => {});
+  }
+}
+for (const type of ['pointerdown', 'keydown', 'wheel', 'touchstart']) {
+  addEventListener(type, () => state.privateUnlocked && state.view === 'private' && privateActive(), { capture: true, passive: true });
+}
+
+/** Lock Private: the host forgets this browser's session; what Private showed goes. */
+async function lockPrivate() {
+  clearTimeout(privateTimer);
+  state.privateUnlocked = false;
+  const locking = api('/api/private/lock', { method: 'POST' }).catch(() => {});
+  if (state.view === 'private') privateExpired();
+  await locking;
+}
+
+/** The host says Private is locked: show it so. */
+function privateExpired() {
+  clearTimeout(privateTimer);
+  state.privateUnlocked = false;
+  if (state.view !== 'private') return;
+  if (!lightbox.hidden) closeLightbox();
+  resetTimeline();
+  $('#scrubber').innerHTML = '';
+  state.hasOlder = false;
+  updateChrome();
+}
+
+// Closing the page locks it too.
+addEventListener('pagehide', () => {
+  if (state.privateUnlocked) fetch('/api/private/lock', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', keepalive: true });
+});
+$('#private-lock-btn').addEventListener('click', () => lockPrivate());
+$('#private-pin-btn').addEventListener('click', async () => {
+  if (await askPin('change')) toast('PIN changed');
+});
+
+/**
+ * Photos just made private: their thumbnails out of the offline cache (sw.js) and the browser's, where they were
+ * kept while they weren't private. Asked for again, they come from the host, which keeps them from being stored.
+ */
+async function forgetThumbs(items) {
+  try {
+    const cache = await globalThis.caches?.open('photobox-thumbs-v1');
+    for (const item of items) await cache?.delete(`/api/media/${item.id}/thumb`, { ignoreSearch: true });
+  } catch { /* no offline cache here */ }
+  for (const item of items) fetch(thumbUrl(item.id, item.v), { cache: 'reload' }).catch(() => {});
+}
+
+/** Make photos private (on), or put them back where they were (off). Making the first ones private chooses the PIN. */
+async function setPrivate(items, on) {
+  if (!items.length || pinDialog.open) return;
+  let chose = false;
+  if (on) {
+    const info = await api('/api/private').catch(() => null);
+    if (info && !info.pin) {
+      if (!await askPin('choose')) return;
+      chose = true;
+    }
+  }
+  try {
+    const { ids, version } = await api('/api/media/private', { method: 'POST', body: { ids: items.map((i) => i.id), private: on } });
+    lastVersion = version; // our own change - the view is updated right here
+    for (const item of items) if (ids.includes(item.id)) removeItem(item);
+    if (on) forgetThumbs(items.filter((i) => ids.includes(i.id)));
+    const what = ids.length === 1 ? '1 photo' : `${ids.length} photos`;
+    toast(on ? `Made ${what} private · they're in Private` : `${what} back in Photos`);
+    // Choosing the PIN unlocked Private; it wasn't opened, so it stays locked.
+    if (chose && state.view !== 'private') lockPrivate();
+    poll();
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
 const FILE_STATES = { deleted: 'Moved to the Trash', pending: 'Waiting', changed: 'Kept' };
 const DEVICE_STATES = { waiting: 'Waiting for the phone', trashed: 'Deleted on the phone', kept: 'Kept on the phone' };
 
@@ -1476,6 +1679,7 @@ function photoActions(item, inViewer) {
       ...(canShare() ? [{ id: 'share-selected', label: `Share ${selected.size} Photos`, keys: null }] : []),
       ...(canWhatsApp() ? [{ id: 'whatsapp-selected', label: `Send ${selected.size} Photos to WhatsApp`, keys: null }] : []),
       { id: 'deselect', label: 'Deselect', keys: null },
+      { id: 'private-selected', label: state.view === 'private' ? `Remove ${selected.size} Photos from Private` : `Make ${selected.size} Photos Private`, keys: null },
       ...(state.canDelete ? [{ id: 'delete-selected', label: `Delete ${selected.size} Photos…`, keys: 'Backspace', separator: true }] : []),
     ];
   }
@@ -1486,6 +1690,7 @@ function photoActions(item, inViewer) {
     ...(canReveal() ? [{ id: 'reveal', label: revealLabel(), keys: null }] : []),
     { id: 'info', label: inViewer && lightbox.classList.contains('info-open') ? 'Hide Info' : 'Get Info', keys: inViewer ? 'I' : null },
     ...(inViewer ? [] : [{ id: selected.has(item.id) ? 'deselect' : 'select', label: selected.has(item.id) ? 'Deselect' : 'Select', keys: null }]),
+    { id: 'private', label: state.view === 'private' ? 'Remove from Private' : 'Make Private', keys: null },
     ...(state.canDelete ? [{ id: 'delete', label: 'Delete…', keys: inViewer ? 'CmdOrCtrl+Backspace' : null, separator: true }] : []),
   ];
 }
@@ -1500,6 +1705,8 @@ function runPhotoAction(id, item, inViewer) {
   else if (id === 'delete') deletePhoto(item);
   else if (id === 'select' || id === 'deselect') toggleSelected(item);
   else if (id === 'delete-selected') deleteSelected();
+  else if (id === 'private') setPrivate([item], state.view !== 'private');
+  else if (id === 'private-selected') setPrivate(state.items.filter((i) => selected.has(i.id)), state.view !== 'private');
   else if (id === 'info' && inViewer) toggleInfo();
   else if (id === 'info') {
     openLightbox(item.id);

@@ -12,6 +12,7 @@ import { createApp } from './server.js';
 import { networkAccess } from './remote.js';
 import { announce } from './announce.js';
 import { Activity, count, nameOfSource, tilde } from './activity.js';
+import { PrivateLock } from './private.js';
 import { Uploads } from './uploads.js';
 import { BackupQueue } from './backup.js';
 import { Deletions } from './deletions.js';
@@ -140,6 +141,7 @@ export async function startPhotobox({ dataDir, archive, port, folders = [], onSc
   const backup = new BackupQueue(library, indexer, uploads, config);
   const deletions = new Deletions(library, indexer, config, { uploads, trash });
   const activity = new Activity(path.join(config.libraryDir, 'activity.json'));
+  const privacy = new PrivateLock(config.dataDir);
   reportActivity(activity, { library, indexer, uploads, backup });
   const hostControl = {
     info: () => ({ pid: process.pid, dataDir: config.dataDir, archive: config.archive?.root ?? null, managedBy, port: config.port,
@@ -159,7 +161,7 @@ export async function startPhotobox({ dataDir, archive, port, folders = [], onSc
     },
     async shutdown() { await close(); },
   };
-  const deps = { library, indexer, watcher, config, network, uploads, backup, deletions, hostControl, activity };
+  const deps = { library, indexer, watcher, config, network, uploads, backup, deletions, hostControl, activity, privacy };
   const servers = [];
   let renew = null;
   let announced = null;

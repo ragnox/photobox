@@ -116,6 +116,7 @@ export async function extractMeta(file, kind, stat, sc) {
     people: sc?.people ?? [],
     favorite: sc?.favorite ?? false,
     archived: sc?.archived ?? false,
+    private: sc?.private ?? false,
   };
 }
 

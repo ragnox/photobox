@@ -277,16 +277,21 @@ ipcMain.handle('send-to-whatsapp', async (event, files) => {
   return true;
 });
 
-/** The files of these photos and a small picture of the first, asked of the host the window shows. */
-async function dragged(ids) {
+/**
+ * The files of these photos and a small picture of the first, asked of the host the window shows, with the
+ * window's cookies: private photos are there only for a window that unlocked them.
+ */
+async function dragged(ids, session) {
   const list = (Array.isArray(ids) ? ids.slice(0, 500) : []).filter((id) => Number.isSafeInteger(id) && id > 0);
   if (!list.length || !serverUrl) return null;
-  const res = await fetch(`${serverUrl}/api/media/files`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids: list }) });
+  const cookie = (await session.cookies.get({ url: serverUrl })).map((c) => `${c.name}=${c.value}`).join('; ');
+  const headers = cookie ? { Cookie: cookie } : {};
+  const res = await fetch(`${serverUrl}/api/media/files`, { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify({ ids: list }) });
   const files = res.ok ? await shareable((await res.json()).files) : [];
   if (!files.length) return null;
   let icon = nativeImage.createEmpty();
   try {
-    const thumb = await fetch(`${serverUrl}/api/media/${list[0]}/thumb`);
+    const thumb = await fetch(`${serverUrl}/api/media/${list[0]}/thumb`, { headers });
     if (thumb.ok) icon = nativeImage.createFromBuffer(Buffer.from(await thumb.arrayBuffer())).resize({ height: 64 });
   } catch { /* the file's own icon will do */ }
   if (icon.isEmpty()) icon = await app.getFileIcon(files[0]);
@@ -296,7 +301,7 @@ async function dragged(ids) {
 ipcMain.on('start-drag', async (event, ids) => {
   if (!trusted(event)) return;
   try {
-    const drag = await dragged(ids);
+    const drag = await dragged(ids, event.sender.session);
     if (drag) event.sender.startDrag({ file: drag.files[0], files: drag.files, icon: drag.icon });
   } catch (err) { log(`Could not drag photos out: ${err.message}`); }
 });

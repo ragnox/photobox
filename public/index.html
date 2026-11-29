@@ -26,6 +26,7 @@
     <div class="spacer"></div>
     <button class="btn" id="select-share" hidden><span data-icon="share"></span><span class="label">Share</span></button>
     <button class="btn" id="select-whatsapp" hidden><span data-icon="send"></span><span class="label">WhatsApp</span></button>
+    <button class="btn" id="select-private"><span data-icon="lock"></span><span class="label">Make private</span></button>
     <button class="btn danger" id="select-delete" hidden><span data-icon="trash"></span><span class="label">Delete</span></button>
   </div>
 
@@ -35,6 +36,7 @@
       <a href="#favorites" data-view="favorites"><span data-icon="heart"></span>Favorites</a>
       <a href="#videos" data-view="videos"><span data-icon="play"></span>Videos</a>
       <a href="#archive" data-view="archive"><span data-icon="archive"></span>Archive</a>
+      <a href="#private" data-view="private"><span data-icon="lock"></span>Private</a>
       <a href="#deleted" data-view="deleted" id="nav-deleted" hidden><span data-icon="trash"></span>Deleted<span class="count" id="deleted-count"></span></a>
     </nav>
     <h3>Albums</h3>
@@ -56,6 +58,12 @@
 
   <main class="main" id="main">
     <div class="view-title" id="view-title" hidden></div>
+    <div class="private-bar" id="private-bar" hidden>
+      <p class="muted small">Only here, while unlocked: not in Photos, albums, favorites or the archive, and not on phones. Their files stay in your folders as they are.</p>
+      <div class="spacer"></div>
+      <button class="btn" id="private-pin-btn">Change PIN</button>
+      <button class="btn" id="private-lock-btn"><span data-icon="lock"></span>Lock</button>
+    </div>
     <div class="load-newer" id="load-newer" hidden><button class="btn" id="newest-btn">Back to newest</button></div>
     <div class="timeline" id="timeline"></div>
     <div class="sentinel" id="sentinel"></div>
@@ -139,6 +147,24 @@
       <div class="dialog-actions">
         <button type="button" class="btn" id="ask-cancel">Cancel</button>
         <button type="submit" class="btn danger" id="ask-ok"></button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog class="dialog pin-dialog" id="pin-dialog" aria-labelledby="pin-title">
+    <form method="dialog" id="pin-form">
+      <h2 id="pin-title"></h2>
+      <p class="muted" id="pin-text"></p>
+      <label id="pin-current-row"><span>Current PIN</span>
+        <input id="pin-current" type="password" inputmode="numeric" pattern="[0-9]{4,8}" maxlength="8" autocomplete="off"></label>
+      <label><span id="pin-label">PIN</span>
+        <input id="pin-input" type="password" inputmode="numeric" pattern="[0-9]{4,8}" maxlength="8" autocomplete="off" required></label>
+      <label id="pin-again-row"><span>Again</span>
+        <input id="pin-again" type="password" inputmode="numeric" pattern="[0-9]{4,8}" maxlength="8" autocomplete="off"></label>
+      <p class="error small" id="pin-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="pin-cancel">Cancel</button>
+        <button type="submit" class="btn primary" id="pin-ok"></button>
       </div>
     </form>
   </dialog>

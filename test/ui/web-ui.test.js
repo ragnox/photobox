@@ -16,6 +16,7 @@ import { createApp } from '../../src/server.js';
 import { Deletions } from '../../src/deletions.js';
 import { Activity } from '../../src/activity.js';
 import { networkAccess } from '../../src/remote.js';
+import { PrivateLock } from '../../src/private.js';
 import { openPage } from './page.js';
 
 const [W, H] = [480, 360];
@@ -98,7 +99,8 @@ before(async () => {
   // Phones may connect, on this computer only: for the pairing dialog.
   const network = networkAccess(config, library, { address: '127.0.0.1' });
   network.port = 4568;
-  const server = http.createServer(createApp({ library, indexer, watcher, config, deletions, activity, network, reveal: async (file) => revealed.push(file) }));
+  const privacy = new PrivateLock(config.dataDir);
+  const server = http.createServer(createApp({ library, indexer, watcher, config, deletions, activity, network, privacy, reveal: async (file) => revealed.push(file) }));
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const screenshots = process.env.PHOTOBOX_UI_SCREENSHOTS ? path.resolve(process.env.PHOTOBOX_UI_SCREENSHOTS) : null;
   if (screenshots) await fs.mkdir(screenshots, { recursive: true });
@@ -232,7 +234,7 @@ test('right-clicking a photo offers to copy it, show it in Finder or show its in
   const copies = await page.evaluate(() => window.copied.length);
   await page.rightClick(`.tile[data-id="${best.id}"]`);
   await open();
-  assert.deepEqual(await menu(), ['Copy Photo', ...finder, 'Get Info', 'Select', 'Delete…']);
+  assert.deepEqual(await menu(), ['Copy Photo', ...finder, 'Get Info', 'Select', 'Make Private', 'Delete…']);
   await page.click('#ctx-menu [data-action="copy"]');
   await page.waitFor((n) => window.copied.length === n + 1 && document.querySelector('#ctx-menu').hidden, copies, 'the copy');
 
@@ -243,7 +245,7 @@ test('right-clicking a photo offers to copy it, show it in Finder or show its in
   // In the viewer it shows the shortcuts, and Esc closes the menu, not the photo.
   await page.rightClick('#lb-stage img');
   await open();
-  assert.deepEqual(await menu(), [`Copy Photo${process.platform === 'darwin' ? '⌘C' : 'Ctrl+C'}`, ...finder, 'Hide InfoI', `Delete…${process.platform === 'darwin' ? '⌘⌫' : 'Ctrl+Backspace'}`]);
+  assert.deepEqual(await menu(), [`Copy Photo${process.platform === 'darwin' ? '⌘C' : 'Ctrl+C'}`, ...finder, 'Hide InfoI', 'Make Private', `Delete…${process.platform === 'darwin' ? '⌘⌫' : 'Ctrl+Backspace'}`]);
   await page.key('Escape');
   await page.waitFor(() => document.querySelector('#ctx-menu').hidden && !document.querySelector('#lightbox').hidden, null, 'only the menu closed');
   if (finder.length) {
@@ -271,6 +273,7 @@ test('in the desktop app the menu is a native one, and what was picked in it is 
       { id: 'reveal', label: finderLabel, keys: null },
       { id: 'info', label: 'Get Info', keys: null },
       { id: 'select', label: 'Select', keys: null },
+      { id: 'private', label: 'Make Private', keys: null },
       { id: 'delete', label: 'Delete…', keys: null, separator: true },
     ]]);
     assert.deepEqual(page.desktop.revealed, [path.join(config.backupDir, '2024/03/PXL_1.jpg')]);
@@ -476,6 +479,91 @@ test('"Not the same photo" shows both photos again', async () => {
   await page.waitFor(() => document.querySelector('#stats').textContent === '4 photos · 0 videos');
 });
 
+/** Types a PIN into a field of the PIN dialog, over what was there. */
+async function typePin(field, pin) {
+  await ctx.page.evaluate((sel) => { document.querySelector(sel).value = ''; }, field);
+  await ctx.page.click(field);
+  await ctx.page.type(pin);
+}
+
+test('photos made private leave every view; Private shows them once unlocked with the PIN, and locks again', async () => {
+  const { page, library, img2 } = ctx;
+  await home();
+  const all = await tiles();
+  const heading = () => page.evaluate(() => (document.querySelector('#empty').hidden ? null : document.querySelector('#empty h2')?.textContent));
+  const thumbStatus = () => page.evaluate((id) => fetch(`/api/media/${id}/thumb`).then((r) => r.status), img2.id);
+
+  // Selected, then Make private: the first time, a PIN is chosen, twice the same.
+  await page.click(`.tile[data-id="${img2.id}"] .pick`);
+  await page.waitFor(() => !document.querySelector('#select-bar').hidden, null, 'the selection bar');
+  assert.equal(await page.text('#select-private'), 'Make private');
+  await page.click('#select-private');
+  await page.waitFor(() => document.querySelector('#pin-dialog').open, null, 'the PIN dialog');
+  assert.equal(await page.text('#pin-title'), 'Choose a PIN for Private');
+  await typePin('#pin-input', '2580');
+  await typePin('#pin-again', '2589');
+  await page.click('#pin-ok');
+  await page.waitFor(() => document.querySelector('#pin-error').textContent === "The two PINs aren't the same.", null, 'the mismatch');
+  await typePin('#pin-again', '2580');
+  await page.click('#pin-ok');
+  await page.waitFor((id) => !document.querySelector('#pin-dialog').open && !document.querySelector(`.tile[data-id="${id}"]`), img2.id, 'the photo gone');
+  assert.equal(await page.text('#toast'), "Made 1 photo private · they're in Private");
+  assert.deepEqual(await tiles(), all.filter((id) => id !== img2.id));
+  assert.equal(library.media(img2.id).private, 1);
+  await page.waitFor((n) => document.querySelector('#stats').textContent === `${n} photos · 0 videos`, all.length - 1, 'the count without it');
+  assert.equal(await thumbStatus(), 404, 'not there while locked, not even at its address');
+
+  // Private asks for the PIN; a wrong one says so.
+  await page.click('#nav a[data-view="private"]');
+  await page.waitFor(() => document.querySelector('#pin-dialog').open, null, 'the PIN dialog');
+  assert.equal(await page.text('#pin-title'), 'Private is locked');
+  await typePin('#pin-input', '1111');
+  await page.click('#pin-ok');
+  await page.waitFor(() => document.querySelector('#pin-error').textContent === 'Wrong PIN.', null, 'the wrong PIN');
+  await typePin('#pin-input', '2580');
+  await page.click('#pin-ok');
+  await page.waitFor((id) => document.querySelector(`.tile[data-id="${id}"]`), img2.id, 'the private photo');
+  assert.deepEqual(await tiles(), [img2.id]);
+  assert.equal(await page.text('#view-title'), 'Private');
+  assert.ok(await page.evaluate(() => !document.querySelector('#private-bar').hidden));
+  assert.equal(await thumbStatus(), 200);
+
+  // Leaving Private locks it.
+  await home();
+  assert.ok(!(await tiles()).includes(img2.id));
+  await page.waitFor((id) => fetch(`/api/media/${id}/thumb`).then((r) => r.status === 404), img2.id, 'locked again');
+
+  // Cancelled at the PIN, Private shows that it's locked, and how to unlock it.
+  await page.click('#nav a[data-view="private"]');
+  await page.waitFor(() => document.querySelector('#pin-dialog').open, null, 'the PIN dialog');
+  await page.click('#pin-cancel');
+  await page.waitFor(async () => !document.querySelector('#pin-dialog').open, null, 'the dialog gone');
+  assert.equal(await heading(), 'Private is locked');
+  assert.deepEqual(await tiles(), []);
+  await page.click('#empty [data-action="unlock"]');
+  await page.waitFor(() => document.querySelector('#pin-dialog').open, null, 'the PIN dialog');
+  await typePin('#pin-input', '2580');
+  await page.click('#pin-ok');
+  await page.waitFor((id) => document.querySelector(`.tile[data-id="${id}"]`), img2.id, 'the private photo');
+
+  // Its menu takes it out of Private, back into Photos.
+  await page.rightClick(`.tile[data-id="${img2.id}"]`);
+  await page.waitFor(() => !document.querySelector('#ctx-menu').hidden, null, 'the menu');
+  assert.ok((await texts('#ctx-menu button')).includes('Remove from Private'));
+  await page.click('#ctx-menu [data-action="private"]');
+  await page.waitFor(() => document.querySelector('#toast').textContent === '1 photo back in Photos', null, 'the toast');
+  await page.waitFor(() => document.querySelector('#empty h2')?.textContent === 'Nothing private', null, 'an empty Private');
+  assert.equal(library.media(img2.id).private, 0);
+
+  // Lock locks it at once.
+  await page.click('#private-lock-btn');
+  await page.waitFor(() => !document.querySelector('#empty').hidden && document.querySelector('#empty h2').textContent === 'Private is locked', null, 'locked');
+  await home();
+  await page.waitFor((n) => document.querySelectorAll('.tile').length === n, all.length, 'all photos');
+  assert.deepEqual(await tiles(), all);
+  await page.waitFor((n) => document.querySelector('#stats').textContent === `${n} photos · 0 videos`, all.length, 'the count with it');
+});
+
 test('deleting a photo asks first, takes it out of the timeline and lists its fingerprint under Deleted', async () => {
   const { page, config, img3, trashed } = ctx;
   await openPhoto(img3.id);
@@ -548,7 +636,8 @@ test('photos are selected by their check mark, ⌘- and Shift-click or their day
   await page.waitFor(() => !document.querySelector('#ctx-menu').hidden, null, 'the menu');
   const items = await texts('#ctx-menu button');
   assert.equal(items[0], 'Deselect');
-  assert.match(items[1], /^Delete 2 Photos…/);
+  assert.equal(items[1], 'Make 2 Photos Private');
+  assert.match(items[2], /^Delete 2 Photos…/);
   await page.key('Escape');
   await page.waitFor(() => document.querySelector('#ctx-menu').hidden, null, 'the menu gone');
   assert.deepEqual(await selected(), doomed, 'Esc closed the menu, the photos stay selected');

@@ -209,6 +209,8 @@ export class Library {
     add('files', 'ctime_ns', 'TEXT');
     add('backup_uploads', 'indexed_at', 'INTEGER');
     add('backup_uploads', 'last_error', 'TEXT');
+    // Hidden from every view until unlocked with a PIN (see private.js).
+    add('media', 'private', 'INTEGER NOT NULL DEFAULT 0');
     this.db.exec(`
       UPDATE media SET quick_hash = hash WHERE quick_hash IS NULL AND length(hash) = 40;
       CREATE UNIQUE INDEX IF NOT EXISTS media_sha256 ON media(sha256) WHERE sha256 IS NOT NULL;
@@ -400,13 +402,13 @@ export class Library {
     const { lastInsertRowid } = this.q(`
       INSERT INTO media (hash, kind, filename, taken_at, local_time, date_source, width, height, duration,
         lat, lon, camera, description, people, favorite, archived, thumb_w, thumb_h, bytes, added_at, sha256, quick_hash,
-        shot_key, dhash)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+        shot_key, dhash, private)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
       m.hash, m.kind, m.filename, m.takenAt, m.localTime, m.dateSource, m.width ?? null, m.height ?? null,
       m.duration ?? null, m.lat ?? null, m.lon ?? null, m.camera ?? null, m.description ?? null,
       m.people?.length ? JSON.stringify(m.people) : null, m.favorite ? 1 : 0, m.archived ? 1 : 0,
       m.thumbW ?? null, m.thumbH ?? null, m.bytes ?? null, Date.now(), m.sha256 ?? null,
-      m.quickHash ?? (/^[a-f0-9]{40}$/.test(m.hash) ? m.hash : null), m.shotKey ?? null, m.dhash ?? null,
+      m.quickHash ?? (/^[a-f0-9]{40}$/.test(m.hash) ? m.hash : null), m.shotKey ?? null, m.dhash ?? null, m.private ? 1 : 0,
     );
     return Number(lastInsertRowid);
   }
@@ -416,10 +418,12 @@ export class Library {
     this.q(`
       UPDATE media SET filename = ?, taken_at = ?, local_time = ?, date_source = ?,
         lat = coalesce(?, lat), lon = coalesce(?, lon), description = coalesce(?, description),
-        people = coalesce(?, people), favorite = max(favorite, ?), archived = ?, shot_key = coalesce(?, shot_key)
+        people = coalesce(?, people), favorite = max(favorite, ?), archived = ?, shot_key = coalesce(?, shot_key),
+        private = max(private, ?)
       WHERE id = ?`).run(
       m.filename, m.takenAt, m.localTime, m.dateSource, m.lat ?? null, m.lon ?? null, m.description ?? null,
-      m.people?.length ? JSON.stringify(m.people) : null, m.favorite ? 1 : 0, m.archived ? 1 : 0, m.shotKey ?? null, id,
+      m.people?.length ? JSON.stringify(m.people) : null, m.favorite ? 1 : 0, m.archived ? 1 : 0, m.shotKey ?? null,
+      m.private ? 1 : 0, id,
     );
   }
 
@@ -473,6 +477,12 @@ export class Library {
   /** Versions follow: a favorite stays one (or stays not one) whichever version is shown. */
   setFavorite(id, favorite) {
     this.q('UPDATE media SET favorite = ? WHERE id = ? OR superseded_by = ?').run(favorite ? 1 : 0, id, id);
+  }
+
+  /** Make photos private, or not: their other versions and the clip of a live photo go along. */
+  setPrivate(ids, on) {
+    const set = this.q('UPDATE media SET private = ? WHERE (id = ? OR superseded_by = ? OR live_of = ?) AND private != ?');
+    return this.tx(() => ids.reduce((n, id) => n + set.run(on ? 1 : 0, id, id, id, on ? 1 : 0).changes, 0));
   }
 
   mediaDetails(id) {
@@ -564,16 +574,21 @@ export class Library {
         FROM file_albums fa JOIN files f ON f.id = fa.file_id JOIN media v ON v.id = f.media_id)
       SELECT a.id, a.name, a.source_id, count(*) AS count,
         (SELECT m2.id FROM members mb2 JOIN media m2 ON m2.id = mb2.media_id
-          WHERE mb2.album_id = a.id AND m2.live_of IS NULL AND m2.archived = 0 ORDER BY m2.taken_at DESC LIMIT 1) AS cover
+          WHERE mb2.album_id = a.id AND m2.live_of IS NULL AND m2.archived = 0 AND m2.private = 0 ORDER BY m2.taken_at DESC LIMIT 1) AS cover
       FROM albums a JOIN members mb ON mb.album_id = a.id JOIN media m ON m.id = mb.media_id
-      -- What the album view shows: no live-photo clips, nothing archived.
-      WHERE m.live_of IS NULL AND m.archived = 0
+      -- What the album view shows: no live-photo clips, nothing archived, nothing private.
+      WHERE m.live_of IS NULL AND m.archived = 0 AND m.private = 0
       GROUP BY a.id ORDER BY a.name COLLATE NOCASE, a.source_id`).all();
   }
 
-  /** WHERE conditions and parameters for a view ('all', 'favorites', 'videos', 'archive'), an optional album and source. */
+  /**
+   * WHERE conditions and parameters for a view ('all', 'favorites', 'videos', 'archive', 'private'), an optional
+   * album and source. Private photos are in Private only, archived or not; every other view leaves them out.
+   */
   #viewFilter(view, albumId, sourceId) {
-    const where = ['m.live_of IS NULL', 'm.superseded_by IS NULL', view === 'archive' ? 'm.archived = 1' : 'm.archived = 0'];
+    const where = ['m.live_of IS NULL', 'm.superseded_by IS NULL'];
+    if (view === 'private') where.push('m.private = 1');
+    else where.push('m.private = 0', view === 'archive' ? 'm.archived = 1' : 'm.archived = 0');
     const params = [];
     if (view === 'favorites') where.push('m.favorite = 1');
     if (view === 'videos') where.push("m.kind = 'video'");
@@ -679,10 +694,10 @@ export class Library {
         changes += this.q('UPDATE media SET superseded_by = ? WHERE id = ? AND superseded_by IS NOT ?').run(by, id, by).changes;
       }
       const merge = this.q(`
-        UPDATE media AS m SET favorite = max(m.favorite, v.favorite), archived = max(m.archived, v.archived),
+        UPDATE media AS m SET favorite = max(m.favorite, v.favorite), archived = max(m.archived, v.archived), private = max(m.private, v.private),
           description = coalesce(m.description, v.description), people = coalesce(m.people, v.people),
           lat = CASE WHEN m.lat IS NULL THEN v.lat ELSE m.lat END, lon = CASE WHEN m.lat IS NULL THEN v.lon ELSE m.lon END
-        FROM media AS v WHERE m.id = ? AND v.id = ? AND (v.favorite > m.favorite OR v.archived > m.archived
+        FROM media AS v WHERE m.id = ? AND v.id = ? AND (v.favorite > m.favorite OR v.archived > m.archived OR v.private > m.private
           OR (m.description IS NULL AND v.description IS NOT NULL) OR (m.people IS NULL AND v.people IS NOT NULL)
           OR (m.lat IS NULL AND v.lat IS NOT NULL))`);
       for (const [version, shown] of superseded) changes += merge.run(shown, version).changes;
@@ -717,12 +732,13 @@ export class Library {
   stats() {
     return this.q(`
       SELECT
-        (SELECT count(*) FROM media WHERE live_of IS NULL AND superseded_by IS NULL AND kind = 'image') AS photos,
-        (SELECT count(*) FROM media WHERE live_of IS NULL AND superseded_by IS NULL AND kind = 'video') AS videos,
-        (SELECT count(*) FROM media WHERE live_of IS NOT NULL) AS live,
-        (SELECT count(*) FROM media WHERE live_of IS NULL AND superseded_by IS NOT NULL) AS versions,
-        (SELECT count(*) FROM files) AS files,
-        (SELECT count(*) FROM media WHERE favorite = 1) AS favorites,
-        (SELECT count(*) FROM media WHERE archived = 1) AS archived`).get();
+        (SELECT count(*) FROM media WHERE live_of IS NULL AND superseded_by IS NULL AND kind = 'image' AND private = 0) AS photos,
+        (SELECT count(*) FROM media WHERE live_of IS NULL AND superseded_by IS NULL AND kind = 'video' AND private = 0) AS videos,
+        (SELECT count(*) FROM media WHERE live_of IS NOT NULL AND private = 0) AS live,
+        (SELECT count(*) FROM media WHERE live_of IS NULL AND superseded_by IS NOT NULL AND private = 0) AS versions,
+        -- Private photos' files aren't counted either: the counts don't tell how many there are.
+        (SELECT count(*) FROM files f JOIN media m ON m.id = f.media_id WHERE m.private = 0) AS files,
+        (SELECT count(*) FROM media WHERE favorite = 1 AND private = 0) AS favorites,
+        (SELECT count(*) FROM media WHERE archived = 1 AND private = 0) AS archived`).get();
   }
 }

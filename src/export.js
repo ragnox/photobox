@@ -64,6 +64,7 @@ function manifestEntry(m, rel, liveOf) {
   if (liveOf) entry.liveOf = liveOf;
   if (m.favorite) entry.favorite = true;
   if (m.archived) entry.archived = true;
+  if (m.private) entry.private = true;
   if (m.description) entry.description = m.description;
   if (m.people) entry.people = JSON.parse(m.people);
   if (m.lat != null && m.lon != null) Object.assign(entry, { lat: m.lat, lon: m.lon });
